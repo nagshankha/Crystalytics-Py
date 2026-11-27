@@ -382,11 +382,12 @@ class CrystalStructure():
       return intervals
 
    def replicate(
-         self,
-         repetitions,
-         partial_plane_steps=None,
-         return_motif_indices=False,
-      ):
+      self,
+      repetitions,
+      partial_plane_steps=None,
+      return_motif_indices=False,
+      shift_origin=None,
+   ):
       """
       Generate full and/or partial replications of the current crystal cell.
 
@@ -427,8 +428,46 @@ class CrystalStructure():
          where ``motif_indices[j]`` identifies the motif in
          ``self.motifs`` from which ``positions[j]`` was generated.
 
-         These indices deliberately refer to the current CrystalStructure,
+         These indices refer to the current CrystalStructure,
          not to its parent or root crystal.
+
+      shift_origin : array-like of bool or None, optional
+         Select the cell-face pairs along which to center the
+         generated atomic positions.
+
+         For example, in 3D:
+
+            shift_origin=(True, True, True)
+
+         centers the occupied atomic region between all three
+         pairs of opposing cell faces.
+
+         Centering is performed using coordinates in the original
+         primitive-vector basis. These coordinates are proportional
+         to perpendicular distances from the corresponding cell
+         faces, even for nonorthogonal cells.
+
+         Let lambda_i be the final cell scale factor along
+         primitive vector i, and let q_min_i and q_max_i be the
+         minimum and maximum generated coordinates along that
+         basis direction.
+
+         The required translation is
+
+            delta_q_i = (lambda_i - q_min_i - q_max_i) / 2.
+
+         For unselected directions, delta_q_i = 0.
+
+         The Cartesian translation is
+
+            delta_r = delta_q @ self.primitive_vectors.
+
+         Only the generated atomic positions are translated.
+         The cell vectors and the corner origin remain unchanged.
+
+         No atoms are added, removed, wrapped, or reordered.
+
+         If None (default), no translation is applied.
 
       Returns
       -------
@@ -444,19 +483,25 @@ class CrystalStructure():
       motif_indices : ndarray, optional
          Returned only when ``return_motif_indices=True``.
 
-         One integer per generated position, identifying the corresponding
-         motif in ``self.motifs``.
+         One integer per generated position, identifying the
+         corresponding motif in ``self.motifs``.
 
       Raises
       ------
       ValueError
-         If repetition counts or partial steps are invalid.
+         If repetition counts, partial steps, or shift_origin
+         are invalid.
 
       TypeError
          If ``return_motif_indices`` is not boolean.
 
+      RuntimeError
+         If shifted atomic positions violate the bounding-cell
+         limits beyond numerical tolerance.
+
       NotImplementedError
-         Replication currently supports only a single-site parent motif.
+         Replication currently supports only a single-site
+         immediate-parent motif.
 
       Notes
       -----
@@ -464,9 +509,9 @@ class CrystalStructure():
 
       TODO
       ----
-      When that restriction is removed, motif-index provenance must retain
-      the same strict positional alignment through all replication,
-      filtering, and truncation operations.
+      When that restriction is removed, motif-index provenance
+      must retain strict positional alignment through all
+      replication, filtering, truncation, and shifting operations.
       """
 
       ndim = len(
@@ -492,9 +537,25 @@ class CrystalStructure():
             "return_motif_indices must be a boolean."
          )
 
-      # Current Stage-3 restriction:
-      # replication is allowed only when the immediate parent,
-      # or self for a root crystal, has a single motif.
+      # NEW: Validate the optional centering mask.
+      if shift_origin is not None:
+
+         shift_origin = np.asarray(
+            shift_origin
+         )
+
+         if (
+            shift_origin.shape != (ndim,)
+            or shift_origin.dtype != np.dtype(bool)
+         ):
+            raise ValueError(
+               "shift_origin must be None or a boolean "
+               f"sequence containing exactly {ndim} values."
+            )
+
+      # Existing restriction: replication is allowed only when
+      # the immediate parent, or self for a root crystal,
+      # has a single motif.
       parent = (
          self._parent_crystal_structure
          if self._parent_crystal_structure is not None
@@ -645,11 +706,90 @@ class CrystalStructure():
          inside
       ]
 
+      # Convert the retained atomic positions to Cartesian
+      # coordinates.
       positions = np.dot(
          fractional_positions,
          self._primitive_vecs,
       )
 
+      # ==========================================================
+      # NEW: Optional centering of generated atomic positions.
+      # ==========================================================
+      if (
+         shift_origin is not None
+         and np.any(shift_origin)
+      ):
+
+         # The existing fractional_positions are expressed
+         # in the original primitive-vector basis.
+         #
+         # There is no need to normalize them by the final
+         # cell scale factors.
+
+         lower = np.min(
+            fractional_positions,
+            axis=0,
+         )
+
+         upper = np.max(
+            fractional_positions,
+            axis=0,
+         )
+
+         # Calculate the translation directly in units of
+         # the original primitive vectors.
+         #
+         # The parentheses evaluate the remaining upper
+         # margin first, avoiding unnecessary normalization.
+         shift = 0.5 * (
+            (scale_factors - upper) - lower
+         )
+
+         # Unselected directions receive zero translation.
+         shift[~shift_origin] = 0.0
+
+         # Validate the shifted coordinate extrema.
+         #
+         # All generated atomic positions undergo the same
+         # translation, so checking the extrema is sufficient.
+         #
+         # The tolerance accounts for floating-point rounding
+         # and scales with the magnitude of the cell coordinates.
+         tolerance = (
+            16
+            * np.finfo(float).eps
+            * np.maximum(
+               1.0,
+               np.abs(scale_factors),
+            )
+         )
+
+         if (
+            np.any(
+               lower + shift < -tolerance
+            )
+            or np.any(
+               upper + shift >= scale_factors + tolerance
+            )
+         ):
+            raise RuntimeError(
+               "shift_origin produced atomic positions outside "
+               "the final bounding cell."
+            )
+
+         # Convert the translation to Cartesian coordinates.
+         #
+         # Only positions are modified.
+         # The bounding-cell vectors remain unchanged.
+         positions += np.dot(
+            shift,
+            self._primitive_vecs,
+         )
+
+      # ==========================================================
+      # Existing return behavior remains unchanged.
+      # ==========================================================
       if return_motif_indices:
          return (
             positions,
